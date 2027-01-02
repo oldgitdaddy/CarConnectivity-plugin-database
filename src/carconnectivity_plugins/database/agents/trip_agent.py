@@ -19,6 +19,7 @@ from carconnectivity.location import Location as CarConnectivityLocation
 from carconnectivity_plugins.database.agents.base_agent import BaseAgent
 from carconnectivity_plugins.database.model.trip import Trip
 from carconnectivity_plugins.database.model.location import Location
+from carconnectivity_plugins.database.model.state import State
 
 if TYPE_CHECKING:
     from typing import Optional
@@ -75,11 +76,27 @@ class TripAgent(BaseAgent):
             self.vehicle = session.merge(self.vehicle)
             session.refresh(self.vehicle)
             self.trip: Optional[Trip] = session.query(Trip).filter(Trip.vehicle == self.vehicle).order_by(Trip.start_date.desc()).first()
+            last_state: Optional[State] = session.query(State).filter(State.vehicle == self.vehicle) \
+                .order_by(State.first_date.desc()).first()
+            last_persisted_state: Optional[GenericVehicle.State] = last_state.state if last_state is not None else None
             self.trip_lock: TimeoutLock = TimeoutLock()
-            if self.trip is not None:
-                if self.trip.destination_date is None:
-                    LOG.info("Last trip for vehicle %s is still open during startup, closing it now", self.vehicle.vin)
+            if self.trip is not None and self.trip.destination_date is None:
+                LOG.info("Last trip for vehicle %s is still open during startup, resuming it", self.vehicle.vin)
         self.session_factory.remove()
+
+        # Seed the state baseline from what is already persisted: after a restart the
+        # connector's state attribute starts empty and __on_state_change only acts on
+        # a transition away from a known state. Without a baseline the first state
+        # after the restart is only stored (a trip that begins right after a restart
+        # is lost) and the following change cannot close an open trip (a trip that
+        # was in progress during the restart is orphaned or split). An open trip
+        # means the vehicle was still driving, so the baseline is IGNITION_ON;
+        # otherwise the last recorded state is used. On a first start nothing is
+        # persisted and the baseline stays None.
+        if self.trip is not None and self.trip.destination_date is None:
+            self.last_carconnectivity_state = GenericVehicle.State.IGNITION_ON
+        elif last_persisted_state is not None:
+            self.last_carconnectivity_state = last_persisted_state
 
         self.carconnectivity_vehicle.state.add_observer(self.__on_state_change, Observable.ObserverEvent.UPDATED, on_transaction_end=True)
         self.__on_state_change(self.carconnectivity_vehicle.state, Observable.ObserverEvent.UPDATED)
@@ -128,8 +145,21 @@ class TripAgent(BaseAgent):
                             if self.last_carconnectivity_state not in (GenericVehicle.State.IGNITION_ON, GenericVehicle.State.DRIVING) \
                                     and element.value in (GenericVehicle.State.IGNITION_ON, GenericVehicle.State.DRIVING):
                                 if self.trip is not None:
-                                    LOG.warning("Starting new trip for vehicle %s while previous trip is still open, closing previous trip first",
-                                                self.vehicle.vin)
+                                    if not self.trip.is_completed():
+                                        LOG.warning("Starting new trip for vehicle %s while previous trip is still open, closing previous trip first",
+                                                    self.vehicle.vin)
+                                        try:
+                                            self.trip.destination_date = element.last_updated if element.last_updated is not None \
+                                                else datetime.now(tz=timezone.utc)
+                                            if self.carconnectivity_vehicle.odometer.enabled and \
+                                                    self.carconnectivity_vehicle.odometer.value is not None:
+                                                self.trip.destination_odometer = \
+                                                    self.carconnectivity_vehicle.odometer.in_locale(locale=self.database_plugin.locale)[0]
+                                            session.commit()
+                                        except DatabaseError as err:
+                                            session.rollback()
+                                            LOG.error('DatabaseError while closing trip for vehicle %s in database: %s', self.vehicle.vin, err)
+                                            self.database_plugin.healthy._set_value(value=False)  # pylint: disable=protected-access
                                     self.trip = None
                                 LOG.info("Starting new trip for vehicle %s", self.vehicle.vin)
                                 start_date: datetime = element.last_updated if element.last_updated is not None else datetime.now(tz=timezone.utc)
